@@ -1,0 +1,114 @@
+# Запуск: cp .env.example .env (заполнить), затем docker compose up -d --build
+# Миграции накатывает одноразовый сервис migrate до старта остальных.
+
+x-app: &app
+  build: .
+  image: apart-parser:latest
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql+asyncpg://apart:${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в .env}@postgres:5432/apart
+    REDIS_URL: redis://redis:6379/0
+    MEDIA_DIR: /app/data/media
+    FB_STATE_FILE: /app/data/fb/fb_state.json
+  volumes:
+    - media:/app/data/media
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+x-depends: &depends
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    migrate: { condition: service_completed_successfully }
+
+x-health: &health
+  interval: 30s
+  timeout: 10s
+  retries: 3
+  start_period: 40s
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: apart
+      POSTGRES_DB: apart
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U apart -d apart"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  web:
+    <<: [*app, *depends]
+    command: ["python", "-m", "app", "web"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-m", "app", "healthcheck", "web"]
+
+  bot:
+    <<: [*app, *depends]
+    command: ["python", "-m", "app", "bot"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-m", "app", "healthcheck", "bot"]
+
+  worker:
+    <<: [*app, *depends]
+    command: ["python", "-m", "app", "worker"]
+    deploy:
+      replicas: 2
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-m", "app", "healthcheck", "worker"]
+
+  scheduler:
+    <<: [*app, *depends]
+    command: ["python", "-m", "app", "scheduler"]
+    volumes:
+      - media:/app/data/media
+      - fbstate:/app/data/fb
+    shm_size: 512m
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-m", "app", "healthcheck", "scheduler"]
+
+  listener:
+    <<: [*app, *depends]
+    command: ["python", "-m", "app", "listener"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-m", "app", "healthcheck", "listener"]
+
+volumes:
+  pgdata:
+  redisdata:
+  media:
+  fbstate:
